@@ -448,6 +448,39 @@ ct_zone_handle_port_update(struct ct_zone_ctx *ctx,
     return false;
 }
 
+/* Handles the CT zone of a chassisredirect port.  Unlike
+ * ct_zone_handle_port_update(), this never applies a zone limit:  on a
+ * full recompute, ct_zones_limits_sync() only applies limits to ports
+ * bound to local OVS interfaces and to the NAT zones of a datapath,
+ * and a chassisredirect port is never bound to an OVS interface.
+ * Returns "true" if there was an update to the context. */
+bool
+ct_zone_handle_cr_port_update(struct ct_zone_ctx *ctx,
+                              const struct sbrec_port_binding *pb,
+                              bool zone_needed, int *scan_start,
+                              int min_ct_zone, int max_ct_zone)
+{
+    struct shash_node *node = shash_find(&ctx->current, pb->logical_port);
+
+    if (node) {
+        struct ct_zone *ct_zone = node->data;
+        if (ct_zone->zone < min_ct_zone || ct_zone->zone > max_ct_zone) {
+            ct_zone_remove(ctx, node->name);
+            node = NULL;
+        }
+    }
+
+    if (zone_needed) {
+        if (!node) {
+            ct_zone_assign_unused(ctx, pb->logical_port,
+                                  scan_start, max_ct_zone);
+        }
+        return true;
+    }
+
+    return node && ct_zone_remove(ctx, node->name);
+}
+
 uint16_t
 ct_zone_find_zone(const struct shash *ct_zones, const char *name)
 {
