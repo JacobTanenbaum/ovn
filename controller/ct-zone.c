@@ -417,12 +417,18 @@ ct_zone_handle_dp_update(struct ct_zone_ctx *ctx,
     return true;
 }
 
-/* Returns "true" if there was an update to the context. */
+/* Handles the CT zone of a port.  "apply_limit" must be false for a
+ * chassisredirect port:  on a full recompute, ct_zones_limits_sync()
+ * only applies limits to ports bound to local OVS interfaces and to
+ * the NAT zones of a datapath, and a chassisredirect port is never
+ * bound to an OVS interface.
+ * Returns "true" if there was an update to the context. */
 bool
 ct_zone_handle_port_update(struct ct_zone_ctx *ctx,
                            const struct sbrec_port_binding *pb,
-                           bool updated, int *scan_start,
-                           int min_ct_zone, int max_ct_zone)
+                           bool zone_needed, int *scan_start,
+                           int min_ct_zone, int max_ct_zone,
+                           bool apply_limit)
 {
     struct shash_node *node = shash_find(&ctx->current, pb->logical_port);
 
@@ -434,18 +440,19 @@ ct_zone_handle_port_update(struct ct_zone_ctx *ctx,
         }
     }
 
-    if (updated) {
+    if (zone_needed) {
         if (!node) {
             ct_zone_assign_unused(ctx, pb->logical_port,
                                   scan_start, max_ct_zone);
         }
-        ct_zone_limit_update(ctx, pb->logical_port, ct_zone_get_pb_limit(pb));
-        return true;
-    } else if (node && ct_zone_remove(ctx, node->name)) {
+        if (apply_limit) {
+            ct_zone_limit_update(ctx, pb->logical_port,
+                                 ct_zone_get_pb_limit(pb));
+        }
         return true;
     }
 
-    return false;
+    return node && ct_zone_remove(ctx, node->name);
 }
 
 uint16_t

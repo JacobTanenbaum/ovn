@@ -2871,6 +2871,309 @@ OVS_WAIT_UNTIL([check_ovsdb_zone lr0_snat $snat_zone])
 OVN_CLEANUP([hv1])
 AT_CLEANUP
 
+# Checks that the OpenFlow flows of the port 'port' in OF table 'table'
+# (matched on the port's tunnel key in reg15) load the CT zone id that is
+# currently assigned to 'zone_port' in the br-int external_ids, i.e. that
+# the physical flows stay in sync with the incrementally updated ct_zones
+# data.  Retried, because the flows are installed shortly after the zone
+# id shows up in the br-int external_ids.
+m4_define([OVN_CHECK_PORT_CT_ZONE_FLOW],
+[OVS_WAIT_UNTIL([
+    zone=$(ovs-vsctl get Bridge br-int external_ids:ct-zone-$2 | tr -d '"');
+    port_key=$(ovn-sbctl --bare --columns=tunnel_key list Port_Binding $1);
+    dp_uuid=$(ovn-sbctl --bare --columns=datapath list Port_Binding $1);
+    dp_key=$(ovn-sbctl --bare --columns=tunnel_key list Datapath_Binding $dp_uuid);
+    test -n "$zone" &&
+    ovs-ofctl dump-flows br-int table=$3 | grep -v NXST_FLOW \
+        | grep "reg15=0x$(printf %x $port_key),metadata=0x$(printf %x $dp_key)" \
+        | grep "load:0x$(printf %x $zone)->NXM_NX_REG13"
+])])
+
+# Checks that no OpenFlow flow loads the (released) CT zone id 'zone'.
+m4_define([OVN_CHECK_NO_CT_ZONE_FLOW],
+[OVS_WAIT_UNTIL([
+    ! ovs-ofctl dump-flows br-int | grep "load:0x$(printf %x $1)->NXM_NX_REG13"
+])])
+
+# Checks that no OpenFlow flow in OF table 'table' outputs to the port
+# 'port' (matched on the port's tunnel key in reg15 and its datapath
+# tunnel key in metadata).
+m4_define([OVN_CHECK_NO_PORT_FLOWS],
+[OVS_WAIT_UNTIL([
+    port_key=$(ovn-sbctl --bare --columns=tunnel_key list Port_Binding $1);
+    dp_uuid=$(ovn-sbctl --bare --columns=datapath list Port_Binding $1);
+    dp_key=$(ovn-sbctl --bare --columns=tunnel_key list Datapath_Binding $dp_uuid);
+    ! ovs-ofctl dump-flows br-int table=$2 | grep -v NXST_FLOW \
+        | grep "reg15=0x$(printf %x $port_key),metadata=0x$(printf %x $dp_key)"
+])])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - I-P for CT zone patch ports])
+AT_KEYWORDS([ovn-ct-zone-patch-ip])
+
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+# ls1 and ls2 are local through their VIFs and lr0 is local through
+# rp-ls1, so attaching lr0 to ls2 only changes the peer set of already
+# local datapaths.
+check ovn-nbctl lr-add lr0
+check ovn-nbctl ls-add ls1
+check ovn-nbctl lrp-add lr0 rp-ls1 00:00:01:01:02:01 10.0.1.1/24
+check ovn-nbctl lsp-add-router-port ls1 ls1-rp rp-ls1
+check ovn-nbctl lsp-add ls1 lsp1 -- lsp-set-addresses lsp1 \
+"00:11:00:00:00:01 10.0.1.2"
+check ovn-nbctl ls-add ls2
+check ovn-nbctl lsp-add ls2 lsp2 -- lsp-set-addresses lsp2 \
+"00:11:00:00:00:02 10.0.2.2"
+
+as hv1
+check ovs-vsctl add-port br-int vif1 \
+    -- set Interface vif1 external_ids:iface-id=lsp1
+check ovs-vsctl add-port br-int vif2 \
+    -- set Interface vif2 external_ids:iface-id=lsp2
+
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+# Attaching lr0 to the already local ls2 assigns the CT zone of the
+# switch-side patch port incrementally.
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check ovn-nbctl --wait=hv lrp-add lr0 rp-ls2 00:00:01:01:02:02 10.0.2.1/24 \
+    -- lsp-add-router-port ls2 ls2-rp rp-ls2
+OVS_WAIT_UNTIL([ovs-vsctl get Bridge br-int external_ids:ct-zone-ls2-rp])
+check_controller_engine_stats hv1 runtime_data norecompute compute
+check_controller_engine_stats hv1 ct_zones norecompute compute
+# The zone id assigned incrementally must be the one loaded in the
+# OpenFlow flows of the switch-side port and of its router-side peer.
+OVN_CHECK_PORT_CT_ZONE_FLOW([ls2-rp], [ls2-rp], [OFTABLE_LOCAL_OUTPUT])
+OVN_CHECK_PORT_CT_ZONE_FLOW([rp-ls2], [ls2-rp], [OFTABLE_LOG_TO_PHY])
+
+# Detaching lr0 from ls2 releases the CT zone incrementally.
+ls2_zone=$(ovs-vsctl get Bridge br-int external_ids:ct-zone-ls2-rp | tr -d '"')
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check ovn-nbctl --wait=hv lsp-del ls2-rp -- lrp-del rp-ls2
+OVS_WAIT_WHILE([ovs-vsctl get Bridge br-int external_ids:ct-zone-ls2-rp])
+check_controller_engine_stats hv1 runtime_data norecompute compute
+check_controller_engine_stats hv1 ct_zones norecompute compute
+# No flow may keep loading the released zone id.
+OVN_CHECK_NO_CT_ZONE_FLOW([$ls2_zone])
+
+# Re-attaching with the same port names re-assigns the zone
+# incrementally.
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check ovn-nbctl --wait=hv lrp-add lr0 rp-ls2 00:00:01:01:02:02 10.0.2.1/24 \
+    -- lsp-add-router-port ls2 ls2-rp rp-ls2
+OVS_WAIT_UNTIL([ovs-vsctl get Bridge br-int external_ids:ct-zone-ls2-rp])
+check_controller_engine_stats hv1 ct_zones norecompute compute
+# The re-assigned zone id (which may differ from the previous one) must
+# be the one loaded in the OpenFlow flows.
+OVN_CHECK_PORT_CT_ZONE_FLOW([ls2-rp], [ls2-rp], [OFTABLE_LOCAL_OUTPUT])
+OVN_CHECK_PORT_CT_ZONE_FLOW([rp-ls2], [ls2-rp], [OFTABLE_LOG_TO_PHY])
+
+# ls3 is not local yet: attaching it to the already local lr0 makes the
+# datapath newly tracked, so a full ct_zones recompute is expected and
+# the zone is assigned by it.
+check ovn-nbctl ls-add ls3
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check ovn-nbctl --wait=hv lrp-add lr0 rp-ls3 00:00:01:01:02:03 10.0.3.1/24 \
+    -- lsp-add-router-port ls3 ls3-rp rp-ls3
+OVS_WAIT_UNTIL([ovs-vsctl get Bridge br-int external_ids:ct-zone-ls3-rp])
+# The datapath becomes newly local, so ct_zones must fully recompute.
+# Only the recompute count is asserted: depending on how the threaded
+# northd batches its SB commits, a no-op ct_zones handler run (e.g.
+# for the new datapath binding) may also land in the window.
+OVS_WAIT_UNTIL([test $(as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats \
+ct_zones recompute) -ge 1])
+OVN_CHECK_PORT_CT_ZONE_FLOW([ls3-rp], [ls3-rp], [OFTABLE_LOCAL_OUTPUT])
+
+# Toggling enable_router_port_acl on a local patch port is still handled
+# by the tracked lports path of the ct_zones handler.  northd propagates
+# the option to the SB port binding only for the switch-side peers of
+# distributed gateway ports, so make rp-ls1 one first.
+check ovn-nbctl --wait=hv lrp-set-gateway-chassis rp-ls1 hv1 20
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check ovn-nbctl --wait=hv set Logical_Switch_Port ls1-rp options:enable_router_port_acl=true
+OVS_WAIT_UNTIL([ovn-sbctl --bare --columns=options list Port_Binding ls1-rp \
+| grep enable_router_port_acl])
+check_controller_engine_stats hv1 ct_zones norecompute compute
+OVN_CHECK_PORT_CT_ZONE_FLOW([ls1-rp], [ls1-rp], [OFTABLE_LOCAL_OUTPUT])
+
+# Removing the option again is handled incrementally too; the zone of
+# ls1-rp is still needed through the peer set of the local switch ls1.
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check ovn-nbctl --wait=hv remove Logical_Switch_Port ls1-rp options enable_router_port_acl
+OVS_WAIT_WHILE([ovn-sbctl --bare --columns=options list Port_Binding ls1-rp \
+| grep enable_router_port_acl])
+OVS_WAIT_UNTIL([ovs-vsctl get Bridge br-int external_ids:ct-zone-ls1-rp])
+check_controller_engine_stats hv1 ct_zones norecompute compute
+OVN_CHECK_PORT_CT_ZONE_FLOW([ls1-rp], [ls1-rp], [OFTABLE_LOCAL_OUTPUT])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - CT zone for enable_router_port_acl patch port on peer removal])
+AT_KEYWORDS([ovn-ct-zone-patch-ip])
+
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+# ls1 and ls2 are local on hv1 through lsp1 and lsp2, and lr0 is local
+# through rp-ls1, so lr0 stays local for the whole test.  rp-ls2 is a
+# distributed gateway port, so northd propagates the
+# enable_router_port_acl option of the switch-side port ls2-rp to its
+# SB port binding and ls2-rp holds a CT zone on hv1 through
+# local_lports.
+check ovn-nbctl lr-add lr0
+check ovn-nbctl ls-add ls1
+check ovn-nbctl lrp-add lr0 rp-ls1 00:00:01:01:01:01 10.0.1.1/24
+check ovn-nbctl lsp-add-router-port ls1 ls1-rp rp-ls1
+check ovn-nbctl lsp-add ls1 lsp1 -- lsp-set-addresses lsp1 \
+"00:11:00:00:00:01 10.0.1.2"
+check ovn-nbctl ls-add ls2
+check ovn-nbctl lrp-add lr0 rp-ls2 00:00:01:01:02:02 10.0.2.1/24
+check ovn-nbctl lrp-set-gateway-chassis rp-ls2 hv1 20
+check ovn-nbctl lsp-add-router-port ls2 ls2-rp rp-ls2
+check ovn-nbctl set Logical_Switch_Port ls2-rp options:enable_router_port_acl=true
+check ovn-nbctl lsp-add ls2 lsp2 -- lsp-set-addresses lsp2 \
+"00:11:00:00:00:02 10.0.2.2"
+
+as hv1
+check ovs-vsctl add-port br-int vif1 \
+    -- set Interface vif1 external_ids:iface-id=lsp1
+check ovs-vsctl add-port br-int vif2 \
+    -- set Interface vif2 external_ids:iface-id=lsp2
+
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+OVS_WAIT_UNTIL([ovs-vsctl get Bridge br-int external_ids:ct-zone-ls2-rp])
+OVN_CHECK_PORT_CT_ZONE_FLOW([ls2-rp], [ls2-rp], [OFTABLE_LOCAL_OUTPUT])
+OVN_CHECK_PORT_CT_ZONE_FLOW([rp-ls2], [ls2-rp], [OFTABLE_LOG_TO_PHY])
+
+# Pause northd and delete the router-side port binding directly in the
+# SB database.  This severs the peer relationship on hv1 without
+# touching the ls2-rp SB row, so the only incremental input is the
+# tracked peer port with zone_needed=false.  The zone must be preserved
+# on hv1: enable_router_port_acl still entitles ls2-rp to a zone through
+# its local_lports entry, like on a full recompute.
+check as northd ovn-appctl -t ovn-northd pause
+rp_ls2_uuid=$(ovn-sbctl --bare --columns=_uuid list Port_Binding rp-ls2)
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check ovn-sbctl destroy Port_Binding $rp_ls2_uuid
+# Normally the compute count would not be sufficient to tell if the
+# deletion was fully processed, but with northd paused there are no
+# other writers, so the only possible compute is the deletion itself.
+OVS_WAIT_UNTIL([
+    test 1 -eq $(as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats \
+runtime_data compute)
+])
+OVS_WAIT_UNTIL([as hv1 ovs-vsctl get Bridge br-int external_ids:ct-zone-ls2-rp])
+check_controller_engine_stats hv1 ct_zones norecompute compute
+
+# The peer relationship is severed, so the flows of ls2-rp and of its
+# (deleted) router-side peer must be gone.  The zone id itself is
+# retained (enable_router_port_acl still entitles ls2-rp to it), and the
+# chassisredirect port cr-ls2-rp that redirects to ls2-rp must keep
+# loading it.
+as hv1
+OVN_CHECK_NO_PORT_FLOWS([ls2-rp], [OFTABLE_LOCAL_OUTPUT])
+OVN_CHECK_NO_PORT_FLOWS([ls2-rp], [OFTABLE_LOG_TO_PHY])
+OVN_CHECK_PORT_CT_ZONE_FLOW([cr-ls2-rp], [ls2-rp], [OFTABLE_LOCAL_OUTPUT])
+
+# Remove the deleted router port and its switch-side port from NB and
+# force a full northd recompute, so that the SB database converges to
+# a consistent state after the direct row deletion above.
+check ovn-nbctl lrp-del rp-ls2 -- lsp-del ls2-rp
+check as northd ovn-appctl -t ovn-northd resume
+check as northd ovn-appctl -t ovn-northd inc-engine/recompute
+
+# The direct SB row deletion above transiently leaves the
+# chassisredirect port referring to a deleted distributed port, which
+# the controller logs a warning for before northd converges.
+OVN_CLEANUP([hv1
+/No port binding record for distributed port*/d
+])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - I-P for CT zones of chassisredirect ports])
+AT_KEYWORDS([ovn-ct-zone-patch-ip])
+
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+# ls1 is local through lsp1 and lr0 is local through rp-ls1, so making
+# rp-ls1 a distributed gateway port only adds the chassisredirect ports
+# to already local datapaths.
+check ovn-nbctl lr-add lr0
+check ovn-nbctl ls-add ls1
+check ovn-nbctl lrp-add lr0 rp-ls1 00:00:01:01:01:01 10.0.1.1/24
+check ovn-nbctl lsp-add-router-port ls1 ls1-rp rp-ls1
+check ovn-nbctl lsp-add ls1 lsp1 -- lsp-set-addresses lsp1 \
+"00:11:00:00:00:01 10.0.1.2"
+
+as hv1
+check ovs-vsctl add-port br-int vif1 \
+    -- set Interface vif1 external_ids:iface-id=lsp1
+
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+# Making rp-ls1 a distributed gateway port creates the chassisredirect
+# ports cr-rp-ls1 (on lr0) and cr-ls1-rp (on ls1).  Their CT zones must
+# be assigned incrementally, like on a full recompute which allocates a
+# zone for every claimed lport.
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check ovn-nbctl --wait=hv lrp-set-gateway-chassis rp-ls1 hv1 20
+OVS_WAIT_UNTIL([ovs-vsctl get Bridge br-int external_ids:ct-zone-cr-ls1-rp])
+OVS_WAIT_UNTIL([ovs-vsctl get Bridge br-int external_ids:ct-zone-cr-rp-ls1])
+check_controller_engine_stats hv1 ct_zones norecompute compute
+
+# The multicast fanout flow of ls1 must load the CT zone of the
+# switch-side chassisredirect port when delivering to the gateway
+# port, like on a full recompute.
+OVS_WAIT_UNTIL([
+cr_zone=$(ovs-vsctl get Bridge br-int external_ids:ct-zone-cr-ls1-rp | tr -d '"');
+rp_key=$(ovn-sbctl --bare --columns=tunnel_key list Port_Binding ls1-rp);
+dp_uuid=$(ovn-sbctl --bare --columns=datapath list Port_Binding ls1-rp);
+dp_key=$(ovn-sbctl --bare --columns=tunnel_key list Datapath_Binding $dp_uuid);
+ovs-ofctl dump-flows br-int table=OFTABLE_LOCAL_OUTPUT | grep -v NXST_FLOW \
+    | grep "metadata=0x$(printf %x $dp_key)" \
+    | grep "load:0x$(printf %x $cr_zone)->NXM_NX_REG13" \
+    | grep "load:0x$(printf %x $rp_key)->NXM_NX_REG15"
+])
+
+# Removing the gateway chassis deletes the chassisredirect ports again;
+# their zones must be released incrementally.
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check ovn-nbctl --wait=hv lrp-del-gateway-chassis rp-ls1 hv1
+OVS_WAIT_WHILE([ovs-vsctl get Bridge br-int external_ids:ct-zone-cr-ls1-rp])
+OVS_WAIT_WHILE([ovs-vsctl get Bridge br-int external_ids:ct-zone-cr-rp-ls1])
+check_controller_engine_stats hv1 ct_zones norecompute compute
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
 OVN_FOR_EACH_NORTHD([
 AT_SETUP([ovn-controller - Local Chassis_Template_Var updates])
 AT_KEYWORDS([templates])
