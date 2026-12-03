@@ -6908,7 +6908,7 @@ skip_port_from_conntrack(const struct ovn_datapath *od, struct ovn_port *op,
 
     /* Transit traffic through a router port can't use ct().  Consider the
      * following configuration: lp1(10.0.0.2) on hostA--ls1--lr0--ls2--lp2
-     * (10.0.1.2) on hostB, For a ping from lp1 to lp2, First, the response
+     * (10.0.1.2) on hostB, for a ping from lp1 to lp2, First, the response
      * will go through ct() with a zone for lp2 in the ls2 ingress pipeline on
      * hostB.  That ct zone knows about this connection. Next, it goes through
      * ct() with the zone for the router port in the egress pipeline of ls2 on
@@ -6917,7 +6917,7 @@ skip_port_from_conntrack(const struct ovn_datapath *od, struct ovn_port *op,
      * such transit traffic would only work with distributed conntrack state
      * across all chassis.
      *
-     * Traffic that terminates on the router port itself, and is therefor
+     * Traffic that terminates on the router port itself, and is therefore
      * processed entirely on the chassis that runs the logical router
      * pipeline, does not have this problem: the router port's zone is local
      * to that chassis, so both directions of the connection can be tracked

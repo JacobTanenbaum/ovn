@@ -24624,7 +24624,7 @@ dnl The router port must have a conntrack zone allocated on this chassis:
 dnl the router echo request and reply are tracked in that zone.
 OVS_WAIT_UNTIL([ovn-appctl -t ovn-controller ct-zone-list | grep -q ls0-lr0])
 
-m4_define([PING_PCT], [grep -o "[[0-9]]\{1,3\}% packet loss"])
+m4_define([PING_PCT], [grep -Eo "[[0-9]]+(\.[[0-9]]+)?% packet loss"])
 
 dnl The router echo reply is conntrack-established in the router port's
 dnl zone, so the stateful SG's built-in est-allow lets it through even
