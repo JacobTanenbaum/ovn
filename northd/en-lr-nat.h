@@ -50,9 +50,9 @@ struct ovn_nat {
 
     struct ovn_port *l3dgw_port; /* If non-NULL, the distributed gateway port
                                   * this NAT will use.  NULL for gateway
-                                  * routers. */
-    bool is_distributed;         /* True if this NAT record is fully
-                                  * distributed. */
+                                  * routers and for routers without any
+                                  * distributed gateway ports. */
+    bool is_distributed;         /* True if this NAT record is distributed. */
     bool is_valid; /* True if the configuration of this entry is valid. */
     enum ovn_nat_type type;
 };

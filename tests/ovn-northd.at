@@ -6419,6 +6419,46 @@ check_lflows() {
     AT_CHECK([test "$expected" = "$match"])
 }
 
+# Check that the flows of the distributed Floating IP NAT rules are
+# present.  Without a gateway port these flows must have no inport or
+# outport term and no is_chassis_resident term: they are programmed on
+# every chassis.
+check_fip_flows_distributed() {
+    ro1_flows=$(ovn-sbctl lflow-list ro1)
+
+    match=$(grep -cF 'match=(ip && ip4.dst == 10.0.0.100), action=(ct_snat;)' <<< "$ro1_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(ip && ip4.dst == 10.0.0.100), action=(ct_dnat(192.168.1.2);)' <<< "$ro1_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(ip && ip4.src == 192.168.1.2), action=(eth.src = 00:00:00:00:00:01; ct_dnat;)' <<< "$ro1_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(ip && ip4.src == 192.168.1.2 && (!ct.trk || !ct.rpl)), action=(eth.src = 00:00:00:00:00:01; ct_snat(10.0.0.100);)' <<< "$ro1_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(reg0 == 10.0.0.100), action=(eth.dst = 00:00:00:00:00:01; next;)' <<< "$ro1_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(eth.dst == 00:00:00:00:00:01), action=(xreg0[[0..47]] = 00:00:00:00:00:01; next;)' <<< "$ro1_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -c "is_chassis_resident" <<< "$ro1_flows")
+    AT_CHECK([test "$match" = "0"])
+
+    ro2_flows=$(ovn-sbctl lflow-list ro2)
+
+    match=$(grep -cF 'match=(ip && ip4.dst == 20.0.0.100), action=(ct_snat;)' <<< "$ro2_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(ip && ip4.dst == 20.0.0.100), action=(ct_dnat(192.168.2.2);)' <<< "$ro2_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(ip && ip4.src == 192.168.2.2), action=(eth.src = 00:00:00:00:00:02; ct_dnat;)' <<< "$ro2_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(ip && ip4.src == 192.168.2.2 && (!ct.trk || !ct.rpl)), action=(eth.src = 00:00:00:00:00:02; ct_snat(20.0.0.100);)' <<< "$ro2_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(reg0 == 20.0.0.100), action=(eth.dst = 00:00:00:00:00:02; next;)' <<< "$ro2_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -cF 'match=(eth.dst == 00:00:00:00:00:02), action=(xreg0[[0..47]] = 00:00:00:00:00:02; next;)' <<< "$ro2_flows")
+    AT_CHECK([test "$match" = "1"])
+    match=$(grep -c "is_chassis_resident" <<< "$ro2_flows")
+    AT_CHECK([test "$match" = "0"])
+}
+
 ovn_start
 
 AS_BOX([Setting up the logical network])
@@ -6534,7 +6574,7 @@ check ovn-nbctl --wait=sb clear logical_router_port ro2-sw ha_chassis_group
 
 check_lflows 0
 
-AS_BOX([Checking that Floating IP NAT flows are not installed with no gateway port set])
+AS_BOX([Checking that distributed Floating IP NAT flows are installed with no gateway port set])
 
 check ovn-nbctl lr-nat-del ro1
 check ovn-nbctl lr-nat-del ro2
@@ -6542,7 +6582,12 @@ check ovn-nbctl lr-nat-del ro2
 check ovn-nbctl lr-nat-add ro1 dnat_and_snat 10.0.0.100 192.168.1.2 vm1 00:00:00:00:00:01
 check ovn-nbctl --wait=sb lr-nat-add ro2 dnat_and_snat 20.0.0.100 192.168.2.2 vm2 00:00:00:00:00:02
 
+# Route redistribution and the gateway-port E/W ARP resolve still do
+# not happen without a gateway port.
 check_lflows 0
+
+# The distributed Floating IP NAT flows themselves are installed.
+check_fip_flows_distributed
 
 AS_BOX([Checking that non-routable Floating IP NAT flows are not installed for gateway routers])
 
@@ -6560,12 +6605,14 @@ check ovn-nbctl --wait=sb --add-route lr-nat-add ro2 dnat_and_snat 20.0.0.100 19
 
 check_lflows 1
 
-AS_BOX([Checking that Floating IP NAT flows are not installed for routers with gateway chassis removed])
+AS_BOX([Checking that distributed Floating IP NAT flows are restored for routers with gateway chassis removed])
 
 check ovn-nbctl lrp-del-gateway-chassis ro1-sw hv1
 check ovn-nbctl --wait=sb lrp-del-gateway-chassis ro2-sw hv2
 
 check_lflows 0
+
+check_fip_flows_distributed
 
 AS_BOX([Checking that Floating IP NAT flows are installed for routers with ha_chassis_group])
 
@@ -6577,12 +6624,14 @@ check ovn-nbctl --wait=sb set logical_router_port ro2-sw ha_chassis_group="$grp2
 
 check_lflows 1
 
-AS_BOX([Checking that Floating IP NAT flows are not installed for routers with HA_Chassis_Group removed])
+AS_BOX([Checking that distributed Floating IP NAT flows are restored for routers with HA_Chassis_Group removed])
 
 check ovn-nbctl clear logical_router_port ro1-sw ha_chassis_group
 check ovn-nbctl --wait=sb clear logical_router_port ro2-sw ha_chassis_group
 
 check_lflows 0
+
+check_fip_flows_distributed
 
 AS_BOX([Checking that Load Balancer VIP flows are not installed for routers with no gateway port])
 
@@ -26495,13 +26544,14 @@ AT_CHECK([grep "lr_out_undnat" lr0flows | ovn_strip_lflows | sort], [0], [dnl
   table=??(lr_out_undnat      ), priority=120  , match=(ip4 && ((ip4.src == 10.0.0.4 && tcp.src == 8080))), action=(ct_dnat;)
 ])
 
-# With use_common_zone the un-DNAT uses the common zone, like the LB's
-# own flows on routers with a distributed gateway port.
+# use_common_zone does not switch the un-DNAT to the common zone on a
+# router without a distributed gateway port: the common-zone actions
+# require one, so the plain ct_dnat stays.
 check ovn-nbctl --wait=sb set NB_Global . options:use_common_zone=true
 ovn-sbctl dump-flows lr0 > lr0flows
 AT_CHECK([grep "lr_out_undnat" lr0flows | ovn_strip_lflows | sort], [0], [dnl
   table=??(lr_out_undnat      ), priority=0    , match=(1), action=(next;)
-  table=??(lr_out_undnat      ), priority=120  , match=(ip4 && ((ip4.src == 10.0.0.4 && tcp.src == 8080))), action=(ct_dnat_in_czone;)
+  table=??(lr_out_undnat      ), priority=120  , match=(ip4 && ((ip4.src == 10.0.0.4 && tcp.src == 8080))), action=(ct_dnat;)
 ])
 
 check ovn-nbctl --wait=sb remove NB_Global . options use_common_zone
@@ -26658,6 +26708,224 @@ OVS_WAIT_FOR_OUTPUT(
 AT_CHECK([ovn-sbctl dump-flows lr0 | grep 'lr_in_dnat.*priority=120' | ovn_strip_lflows], [0], [dnl
   table=??(lr_in_dnat         ), priority=120  , match=(ct.new && !ct.rel && ip4 && ip4.dst == 10.0.0.10 && reg1[[16..23]] == 6 && reg1[[0..15]] == 80), action=(drop;)
 ])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Distributed NAT on a router without a distributed gateway port])
+AT_KEYWORDS([nat])
+
+ovn_start
+
+check ovn-nbctl ls-add inside
+check ovn-nbctl lsp-add inside vm1 \
+    -- lsp-set-addresses vm1 "00:00:00:00:00:11 192.168.1.2"
+
+check ovn-nbctl ls-add outside
+check ovn-nbctl lsp-add-localnet-port outside ln-outside phys
+
+check ovn-nbctl lr-add r1
+check ovn-nbctl lrp-add r1 r1-inside 00:00:00:00:00:21 192.168.1.1/24
+check ovn-nbctl lsp-add-router-port inside inside-r1 r1-inside
+check ovn-nbctl lrp-add r1 r1-out 00:00:00:00:00:22 10.0.0.1/24
+check ovn-nbctl lsp-add-router-port outside outside-r1 r1-out
+
+check ovn-nbctl --wait=sb lr-nat-add r1 dnat_and_snat 10.0.0.100 192.168.1.2 \
+    vm1 00:00:00:00:00:01
+
+# A distributed NAT rule on a router without a DGP gets its NAT flows on
+# every chassis: no inport/outport and no is_chassis_resident terms.
+ovn-sbctl lflow-list r1 > r1flows
+AT_CAPTURE_FILE([r1flows])
+
+AT_CHECK([grep "lr_in_unsnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_unsnat       ), priority=0    , match=(1), action=(next;)
+  table=??(lr_in_unsnat       ), priority=100  , match=(ip && ip4.dst == 10.0.0.100), action=(ct_snat;)
+])
+
+AT_CHECK([grep "lr_in_dnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_dnat         ), priority=0    , match=(1), action=(next;)
+  table=??(lr_in_dnat         ), priority=100  , match=(ip && ip4.dst == 10.0.0.100), action=(ct_dnat(192.168.1.2);)
+])
+
+AT_CHECK([grep "lr_out_undnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_out_undnat      ), priority=0    , match=(1), action=(next;)
+  table=??(lr_out_undnat      ), priority=100  , match=(ip && ip4.src == 192.168.1.2), action=(eth.src = 00:00:00:00:00:01; ct_dnat;)
+])
+
+AT_CHECK([grep "lr_out_snat" r1flows | ovn_strip_lflows | sort], [0], [dnl
+  table=??(lr_out_snat        ), priority=0    , match=(1), action=(next;)
+  table=??(lr_out_snat        ), priority=120  , match=(nd_ns), action=(next;)
+  table=??(lr_out_snat        ), priority=33   , match=(ip && ip4.src == 192.168.1.2 && (!ct.trk || !ct.rpl)), action=(eth.src = 00:00:00:00:00:01; ct_snat(10.0.0.100);)
+])
+
+# The NAT external MAC is admitted without an inport or a chassis term.
+AT_CHECK([grep "lr_in_admission" r1flows | grep "00:00:00:00:00:01" | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_admission    ), priority=50   , match=(eth.dst == 00:00:00:00:00:01), action=(xreg0[[0..47]] = 00:00:00:00:00:01; next;)
+])
+
+AT_CHECK([grep "lr_in_arp_resolve" r1flows | grep "10.0.0.100" | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_arp_resolve  ), priority=100  , match=(reg0 == 10.0.0.100), action=(eth.dst = 00:00:00:00:00:01; next;)
+])
+
+# No chassis residency gating anywhere in the router's flows.
+AT_CHECK([grep -q "is_chassis_resident" r1flows], [1])
+
+# The gw_redirect, egr_loop and chk_dnat_local tables take no NAT
+# flows: all of them need a DGP.
+AT_CHECK([grep -e "lr_in_gw_redirect" -e "lr_out_egr_loop" -e "lr_out_chk_dnat_local" r1flows | grep -q "priority=[1-9]"], [1])
+
+# With use_common_zone, the flows keep the plain ct_dnat / ct_snat
+# actions: the common-zone actions and their supporting flows require
+# a distributed gateway port.
+check ovn-nbctl --wait=sb set NB_Global . options:use_common_zone=true
+ovn-sbctl lflow-list r1 > r1flows
+AT_CAPTURE_FILE([r1flows])
+
+AT_CHECK([grep "lr_in_unsnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_unsnat       ), priority=0    , match=(1), action=(next;)
+  table=??(lr_in_unsnat       ), priority=100  , match=(ip && ip4.dst == 10.0.0.100), action=(ct_snat;)
+])
+
+AT_CHECK([grep "lr_in_dnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_dnat         ), priority=0    , match=(1), action=(next;)
+  table=??(lr_in_dnat         ), priority=100  , match=(ip && ip4.dst == 10.0.0.100), action=(ct_dnat(192.168.1.2);)
+])
+
+AT_CHECK([grep "lr_out_undnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_out_undnat      ), priority=0    , match=(1), action=(next;)
+  table=??(lr_out_undnat      ), priority=100  , match=(ip && ip4.src == 192.168.1.2), action=(eth.src = 00:00:00:00:00:01; ct_dnat;)
+])
+
+AT_CHECK([grep "lr_out_snat" r1flows | ovn_strip_lflows | sort], [0], [dnl
+  table=??(lr_out_snat        ), priority=0    , match=(1), action=(next;)
+  table=??(lr_out_snat        ), priority=120  , match=(nd_ns), action=(next;)
+  table=??(lr_out_snat        ), priority=33   , match=(ip && ip4.src == 192.168.1.2 && (!ct.trk || !ct.rpl)), action=(eth.src = 00:00:00:00:00:01; ct_snat(10.0.0.100);)
+])
+
+# The check_dnat_local table still takes no NAT flows: its consumers
+# need a distributed gateway port too.
+AT_CHECK([grep "lr_out_chk_dnat_local" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_out_chk_dnat_local), priority=0    , match=(1), action=(reg9[[4]] = 0; next;)
+])
+
+check ovn-nbctl --wait=sb remove NB_Global . options use_common_zone
+
+# Centralized NAT rules still get no NAT flows without a DGP.  (The
+# router-level priority-90 ARP responder flows for the NAT external IPs
+# are not NAT flows and keep working.)
+check ovn-nbctl --wait=sb lr-nat-add r1 snat 10.0.0.200 192.168.1.0/24
+check ovn-nbctl --wait=sb lr-nat-add r1 dnat 10.0.0.150 192.168.1.5
+ovn-sbctl lflow-list r1 > r1flows
+AT_CHECK([grep -e "lr_in_unsnat" -e "lr_in_dnat" -e "lr_out_undnat" \
+    -e "lr_out_snat" -e "lr_in_arp_resolve" -e "lr_in_admission" r1flows \
+    | grep -q -e "10.0.0.200" -e "10.0.0.150" -e "192.168.1.5"], [1])
+
+check ovn-nbctl --wait=sb lr-nat-del r1 snat 192.168.1.0/24
+check ovn-nbctl --wait=sb lr-nat-del r1 dnat 10.0.0.150
+
+# A stateless distributed NAT rule programs the stateless actions.
+nat_uuid=$(fetch_column nb:NAT _uuid external_ip=10.0.0.100)
+check ovn-nbctl --wait=sb set NAT $nat_uuid options:stateless=true
+ovn-sbctl lflow-list r1 > r1flows
+
+AT_CHECK([grep "lr_in_unsnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_unsnat       ), priority=0    , match=(1), action=(next;)
+  table=??(lr_in_unsnat       ), priority=100  , match=(ip && ip4.dst == 10.0.0.100), action=(next;)
+])
+
+AT_CHECK([grep "lr_in_dnat" r1flows | ovn_strip_lflows | sort], [0], [dnl
+  table=??(lr_in_dnat         ), priority=0    , match=(1), action=(next;)
+  table=??(lr_in_dnat         ), priority=100  , match=(ip && ip4.dst == 10.0.0.100), action=(ip4.dst=192.168.1.2; next;)
+  table=??(lr_in_dnat         ), priority=101  , match=(ip && ip4.dst == 10.0.0.100 && icmp4 && icmp4.type == {3, 11, 12}), action=(ip4.dst=192.168.1.2; icmp4.inner_ip4.src = 192.168.1.2; next;)
+])
+
+AT_CHECK([grep "lr_out_undnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_out_undnat      ), priority=0    , match=(1), action=(next;)
+  table=??(lr_out_undnat      ), priority=100  , match=(ip && ip4.src == 192.168.1.2), action=(eth.src = 00:00:00:00:00:01; next;)
+])
+
+AT_CHECK([grep "lr_out_snat" r1flows | ovn_strip_lflows | sort], [0], [dnl
+  table=??(lr_out_snat        ), priority=0    , match=(1), action=(next;)
+  table=??(lr_out_snat        ), priority=120  , match=(nd_ns), action=(next;)
+  table=??(lr_out_snat        ), priority=33   , match=(ip && ip4.src == 192.168.1.2), action=(eth.src = 00:00:00:00:00:01; ip4.src=10.0.0.100; next;)
+])
+
+check ovn-nbctl --wait=sb set NAT $nat_uuid options:stateless=false
+
+# Clearing logical_port/external_mac reverts the rule to centralized
+# handling, which gets no flows without a DGP.
+check ovn-nbctl --wait=sb clear NAT $nat_uuid external_mac
+check ovn-nbctl --wait=sb clear NAT $nat_uuid logical_port
+ovn-sbctl lflow-list r1 > r1flows
+AT_CHECK([grep -q "ip4.dst == 10.0.0.100" r1flows], [1])
+AT_CHECK([grep -q "lr_in_admission.*00:00:00:00:00:01" r1flows], [1])
+
+check ovn-nbctl --wait=sb lr-nat-del r1 dnat_and_snat 10.0.0.100
+
+# Dynamic routing publishes the FIP's /32 with the FIP's LSP as the
+# tracked port, which is what BGP advertise-from-host needs.
+check ovn-nbctl --wait=sb lr-nat-add r1 dnat_and_snat 10.0.0.100 192.168.1.2 \
+    vm1 00:00:00:00:00:01
+check ovn-nbctl set Logical_Router r1 options:dynamic-routing=true
+check ovn-nbctl --wait=sb lrp-set-options r1-out dynamic-routing-redistribute=nat
+
+datapath_r1=$(fetch_column Datapath_Binding _uuid external_ids:name=r1)
+pb_r1_out=$(fetch_column Port_Binding _uuid logical_port=r1-out)
+pb_vm1=$(fetch_column Port_Binding _uuid logical_port=vm1)
+
+check_row_count Advertised_Route 1
+check_row_count Advertised_Route 1 \
+    ip_prefix="10.0.0.100"         \
+    datapath=$datapath_r1          \
+    logical_port=$pb_r1_out        \
+    tracked_port=$pb_vm1
+
+check ovn-nbctl --wait=sb remove Logical_Router r1 options dynamic-routing
+check ovn-nbctl --wait=sb remove Logical_Router_Port r1-out options dynamic-routing-redistribute
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 0
+
+# Adding a gateway chassis to r1-out recomputes the flows to the DGP
+# form with the port and chassis residency terms.
+check ovn-sbctl chassis-add gw1 geneve 127.0.0.1
+check ovn-nbctl --wait=sb lrp-set-gateway-chassis r1-out gw1 100
+
+ovn-sbctl lflow-list r1 > r1flows
+AT_CAPTURE_FILE([r1flows])
+
+AT_CHECK([grep "lr_in_unsnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_unsnat       ), priority=0    , match=(1), action=(next;)
+  table=??(lr_in_unsnat       ), priority=100  , match=(ip && ip4.dst == 10.0.0.100 && inport == "r1-out"), action=(ct_snat;)
+])
+
+AT_CHECK([grep "lr_out_snat" r1flows | ovn_strip_lflows | sort], [0], [dnl
+  table=??(lr_out_snat        ), priority=0    , match=(1), action=(next;)
+  table=??(lr_out_snat        ), priority=120  , match=(nd_ns), action=(next;)
+  table=??(lr_out_snat        ), priority=161  , match=(ip && ip4.src == 192.168.1.2 && outport == "r1-out" && is_chassis_resident("vm1") && (!ct.trk || !ct.rpl)), action=(eth.src = 00:00:00:00:00:01; ct_snat(10.0.0.100);)
+])
+
+AT_CHECK([grep "lr_in_admission" r1flows | grep "00:00:00:00:00:01" | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_admission    ), priority=50   , match=(eth.dst == 00:00:00:00:00:01 && inport == "r1-out" && is_chassis_resident("vm1")), action=(xreg0[[0..47]] = 00:00:00:00:00:22; next;)
+])
+
+# Removing the gateway chassis recomputes the flows back to the
+# no-DGP form.
+check ovn-nbctl --wait=sb lrp-del-gateway-chassis r1-out gw1
+
+ovn-sbctl lflow-list r1 > r1flows
+AT_CHECK([grep "lr_in_unsnat" r1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_unsnat       ), priority=0    , match=(1), action=(next;)
+  table=??(lr_in_unsnat       ), priority=100  , match=(ip && ip4.dst == 10.0.0.100), action=(ct_snat;)
+])
+AT_CHECK([grep -q "is_chassis_resident" r1flows], [1])
+
+# An unrelated NB change must not change the computed state.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb set logical_router_port r1-inside options:foo=bar
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
 
 OVN_CLEANUP_NORTHD
 AT_CLEANUP

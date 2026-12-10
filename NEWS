@@ -1,5 +1,9 @@
 Post v26.09.0
 --------------
+   - Floating IPs (dnat_and_snat rules with both logical_port and
+     external_mac set) now work on logical routers without any gateway
+     chassis.  The NAT flows are generated on every chassis, without
+     is_chassis_resident gating.
    - Load balancer health checks can now use a port and a protocol
      different from the backend's port and the load balancer's protocol.
      They are set in the ip_port_mappings column in Load_Balancer table.

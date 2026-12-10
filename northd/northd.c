@@ -2093,8 +2093,16 @@ join_logical_ports(const struct sbrec_port_binding_table *sbrec_pb_table,
     }
 }
 
+/* Return true if the NAT rule's external MAC and IP are published on the
+ * logical switch port so that the network can ARP for the external IP and
+ * deliver traffic to the chassis hosting nat->logical_port. The router-side
+ * flows of a distributed NAT rule apply on a router without any distributed
+ * gateway port, but the address publishing of the FIP does not. A router
+ * without a distributed gateway port relies on the CMS to make sure that
+ * traffic to the NAT external IP reaches the chassis hosting
+ * nat->logical_port. */
 static bool
-is_nat_distributed(const struct nbrec_nat *nat,
+is_nat_published_on_lsp(const struct nbrec_nat *nat,
                    const struct ovn_datapath *od)
 {
     return !vector_is_empty(&od->l3dgw_ports)
@@ -2158,9 +2166,9 @@ get_nat_addresses(const struct ovn_port *op, size_t *n, bool routable_only,
             continue;
         }
 
-        /* Determine whether this NAT rule satisfies the conditions for
-         * distributed NAT processing. */
-        if (is_nat_distributed(nat, op->od)) {
+        /* Determine whether this NAT rule's external MAC and IP are
+         * published on this logical switch port. */
+        if (is_nat_published_on_lsp(nat, op->od)) {
             /* Distributed NAT rule. */
             if (eth_addr_from_string(nat->external_mac, &mac)) {
                 struct ds address = DS_EMPTY_INITIALIZER;
@@ -13563,7 +13571,8 @@ struct lrouter_nat_lb_flows_ctx {
 static inline bool
 lrouter_use_common_zone(const struct ovn_datapath *od)
 {
-    return !od->is_gw_router && use_common_zone;
+    return !od->is_gw_router && use_common_zone
+           && !vector_is_empty(&od->l3dgw_ports);
 }
 
 static void
@@ -17958,8 +17967,12 @@ build_lrouter_in_unsnat_match(const struct ovn_datapath *od,
     if (!od->is_gw_router) {
         /* Distributed router. */
 
-        /* Traffic received on l3dgw_port is subject to NAT. */
-        ds_put_format(match, " && inport == %s", l3dgw_port->json_key);
+        /* Traffic received on l3dgw_port is subject to NAT.  A
+         * distributed NAT rule on a router without a DGP applies on
+         * every chassis. */
+        if (l3dgw_port) {
+            ds_put_format(match, " && inport == %s", l3dgw_port->json_key);
+        }
 
         if (!distributed_nat && !vector_is_empty(&od->l3dgw_ports)) {
             /* Flows for NAT rules that are centralized are only
@@ -18095,8 +18108,12 @@ build_lrouter_in_dnat_flow(struct lflow_table *lflows,
     } else {
         /* Distributed router. */
 
-        /* Traffic received on l3dgw_port is subject to NAT. */
-        ds_put_format(match, " && inport == %s", l3dgw_port->json_key);
+        /* Traffic received on l3dgw_port is subject to NAT.  A
+         * distributed NAT rule on a router without a DGP applies on
+         * every chassis. */
+        if (l3dgw_port) {
+            ds_put_format(match, " && inport == %s", l3dgw_port->json_key);
+        }
         if (!distributed_nat && !vector_is_empty(&od->l3dgw_ports)) {
             /* Flows for NAT rules that are centralized are only
             * programmed on the gateway chassis. */
@@ -18220,8 +18237,20 @@ build_lrouter_out_undnat_flow(struct lflow_table *lflows,
     *
     * Note that this only applies for NAT on a distributed router.
     */
-    if (vector_is_empty(&od->l3dgw_ports) ||
-        !(nat_entry->type == DNAT || nat_entry->type == DNAT_AND_SNAT)) {
+    if (!(nat_entry->type == DNAT || nat_entry->type == DNAT_AND_SNAT)) {
+        return;
+    }
+
+    /* On a router without a distributed gateway port, a distributed
+     * NAT rule still un-DNATs the replies. The packet must re-enter the
+     * router on the chassis where the NAT's logical port resides.
+     * Centralized rules and gateway routers are handled by other flows.
+     *
+     * The od->is_gw_router early return below also covers the
+     * contradictory configuration of a gateway router (options:chassis
+     * set) that has a port with a gateway chassis. */
+    if (od->is_gw_router
+        || (vector_is_empty(&od->l3dgw_ports) && !distributed_nat)) {
         return;
     }
 
@@ -18229,9 +18258,11 @@ build_lrouter_out_undnat_flow(struct lflow_table *lflows,
     ds_clear(actions);
 
     const struct nbrec_nat *nat = nat_entry->nb;
-    ds_put_format(match, "ip && ip%c.src == %s && outport == %s",
-                  is_v6 ? '6' : '4', nat->logical_ip,
-                  l3dgw_port->json_key);
+    ds_put_format(match, "ip && ip%c.src == %s",
+                  is_v6 ? '6' : '4', nat->logical_ip);
+    if (l3dgw_port) {
+        ds_put_format(match, " && outport == %s", l3dgw_port->json_key);
+    }
     if (!distributed_nat && !vector_is_empty(&od->l3dgw_ports)) {
         /* Flows for NAT rules that are centralized are only
         * programmed on the gateway chassis. */
@@ -18307,10 +18338,13 @@ build_lrouter_out_snat_match(struct lflow_table *lflows,
                   nat->logical_ip);
 
     if (!od->is_gw_router) {
-        /* Distributed router. */
-        ds_put_format(match, " && %s == %s",
-                      is_reverse ? "inport" : "outport",
-                      l3dgw_port->json_key);
+        /* Distributed router.  A distributed NAT rule on a router
+         * without a DGP applies on every chassis. */
+        if (l3dgw_port) {
+            ds_put_format(match, " && %s == %s",
+                          is_reverse ? "inport" : "outport",
+                          l3dgw_port->json_key);
+        }
         if (!vector_is_empty(&od->l3dgw_ports)) {
             ds_put_format(match, " && is_chassis_resident(\"%s\")",
                           distributed_nat
@@ -18462,7 +18496,8 @@ build_lrouter_out_snat_flow(struct lflow_table *lflows,
      * properly tracked so we can decide whether to perform SNAT on traffic
      * exiting the network. */
     if (features->ct_commit_to_zone && features->ct_next_zone &&
-        !od->is_gw_router && !commit_all) {
+        !od->is_gw_router && !commit_all
+        && !vector_is_empty(&od->l3dgw_ports)) {
         const char *zone;
         uint16_t prio_offset;
         if (nat_entry->type == SNAT) {
@@ -18603,31 +18638,51 @@ build_lrouter_ingress_flow(struct lflow_table *lflows,
     * ingress traffic with eth.dst matching nat->external_mac
     * on the l3dgw_port instance where nat->logical_port is
     * resident. */
-    if (distributed_nat) {
-        /* Store the ethernet address of the port receiving the packet.
-        * This will save us from having to match on inport further
-        * down in the pipeline.
-        */
-        int gw_mtu = smap_get_int(&l3dgw_port->nbrp->options,
-                                  "gateway_mtu", 0);
-        ds_clear(match);
-        ds_put_format(match,
-                      "eth.dst == "ETH_ADDR_FMT" && inport == %s"
-                      " && is_chassis_resident(\"%s\")",
-                      ETH_ADDR_ARGS(mac),
-                      l3dgw_port->json_key,
-                      nat->logical_port);
-        build_gateway_mtu_flow(lflows, l3dgw_port,
-                               S_ROUTER_IN_ADMISSION, 50, 55,
-                               match, actions, &nat->header_,
-                               lflow_ref,
-                               REG_INPORT_ETH_ADDR " = %s; next;",
-                               l3dgw_port->lrp_networks.ea_s);
-        if (gw_mtu) {
-            build_lrouter_ingress_nat_check_pkt_len(lflows, nat, od, is_v6,
-                                                    match, actions, gw_mtu,
-                                                    l3dgw_port, meter_groups,
-                                                    lflow_ref);
+    if (distributed_nat && !od->is_gw_router) {
+        if (l3dgw_port) {
+            /* Store the ethernet address of the port receiving the packet.
+            * This will save us from having to match on inport further
+            * down in the pipeline.
+            */
+            int gw_mtu = smap_get_int(&l3dgw_port->nbrp->options,
+                                      "gateway_mtu", 0);
+            ds_clear(match);
+            ds_put_format(match,
+                          "eth.dst == "ETH_ADDR_FMT" && inport == %s"
+                          " && is_chassis_resident(\"%s\")",
+                          ETH_ADDR_ARGS(mac),
+                          l3dgw_port->json_key,
+                          nat->logical_port);
+            build_gateway_mtu_flow(lflows, l3dgw_port,
+                                   S_ROUTER_IN_ADMISSION, 50, 55,
+                                   match, actions, &nat->header_,
+                                   lflow_ref,
+                                   REG_INPORT_ETH_ADDR " = %s; next;",
+                                   l3dgw_port->lrp_networks.ea_s);
+            if (gw_mtu) {
+                build_lrouter_ingress_nat_check_pkt_len(lflows, nat, od,
+                                                        is_v6, match,
+                                                        actions, gw_mtu,
+                                                        l3dgw_port,
+                                                        meter_groups,
+                                                        lflow_ref);
+            }
+        } else {
+            /* A distributed NAT rule on a router without a DGP admits
+             * the NAT's frames on every chassis: the CMS makes sure,
+             * through its logical topology, that they are delivered to
+             * the chassis where the NAT's logical port resides.  The
+             * gateway_mtu handling does not apply, as it needs the
+             * DGP's port options. */
+            ds_clear(match);
+            ds_put_format(match, "eth.dst == "ETH_ADDR_FMT,
+                          ETH_ADDR_ARGS(mac));
+            ds_clear(actions);
+            ds_put_format(actions, REG_INPORT_ETH_ADDR " = "ETH_ADDR_FMT"; "
+                          "next;", ETH_ADDR_ARGS(mac));
+            ovn_lflow_add(lflows, od, S_ROUTER_IN_ADMISSION, 50,
+                          ds_cstr(match), ds_cstr(actions), lflow_ref,
+                          WITH_HINT(&nat->header_));
         }
     }
 }
@@ -18875,12 +18930,11 @@ build_lrouter_nat_defrag_and_lb(
         build_lrouter_in_ct_extract_flows(lflows, od, lflow_ref);
     }
 
-    /* NAT rules are only valid on Gateway routers and routers with
+    /* NAT rules are valid on gateway routers and on routers with
      * l3dgw_ports (router has port(s) with gateway chassis
-     * specified). */
-    if (!od->is_gw_router && vector_is_empty(&od->l3dgw_ports)) {
-        return;
-    }
+     * specified).  On a router without any l3dgw port, only
+     * distributed NAT rules (dnat_and_snat with logical_port and
+     * external_mac) are processed. */
 
     struct sset nat_entries = SSET_INITIALIZER(&nat_entries);
     const struct lr_nat_record *lrnat_rec = lr_stateful_rec->lrnat_rec;
@@ -18897,6 +18951,14 @@ build_lrouter_nat_defrag_and_lb(
         const struct nbrec_nat *nat = nat_entry->nb;
 
         if (!nat_entry->is_valid) {
+            continue;
+        }
+
+        /* On a router without any l3dgw port, only distributed NAT
+         * rules are processed: centralized rules still require a
+         * gateway router or a distributed gateway port. */
+        if (!od->is_gw_router && vector_is_empty(&od->l3dgw_ports)
+            && !nat_entry->is_distributed) {
             continue;
         }
 
@@ -18949,37 +19011,51 @@ build_lrouter_nat_defrag_and_lb(
             sset_add(&nat_entries, nat->external_ip);
         } else {
             if (!sset_contains(&nat_entries, nat->external_ip)) {
-                /* Drop packets coming in from external that still has
-                 * destination IP equals to the NAT external IP, to avoid loop.
-                 * The packets must have gone through DNAT/unSNAT stage but
-                 * failed to convert the destination. */
+                struct ovn_port *l3dgw_port = nat_entry->l3dgw_port;
+                if (l3dgw_port) {
+                    /* Drop packets coming in from external that still has
+                     * destination IP equals to the NAT external IP, to
+                     * avoid loop. The packets must have gone through
+                     * DNAT/unSNAT stage but failed to convert the
+                     * destination. */
+                    ds_clear(match);
+                    ds_put_format(
+                        match,
+                        "inport == %s && outport == %s && ip%s.dst == %s",
+                        l3dgw_port->json_key, l3dgw_port->json_key,
+                        is_v6 ? "6" : "4", nat->external_ip);
+                    ovn_lflow_add(lflows, od, S_ROUTER_IN_ARP_RESOLVE, 150,
+                                  ds_cstr(match), debug_drop_action(),
+                                  lflow_ref, WITH_HINT(&nat->header_));
+                }
+                /* Now for packets coming from other (downlink) LRPs, allow
+                 * ARP resolve for the NAT IP, so that such packets can be
+                 * forwarded for E/W NAT.  On a router without a DGP the
+                 * flow admits the NAT IP on any outport: reg0 is only set
+                 * to the external IP by routing toward it, and the
+                 * external MAC is globally unique. */
                 ds_clear(match);
+                if (l3dgw_port) {
+                    ds_put_format(match, "outport == %s && ",
+                                  l3dgw_port->json_key);
+                }
                 ds_put_format(
-                    match, "inport == %s && outport == %s && ip%s.dst == %s",
-                    nat_entry->l3dgw_port->json_key,
-                    nat_entry->l3dgw_port->json_key,
-                    is_v6 ? "6" : "4", nat->external_ip);
-                ovn_lflow_add(lflows, od, S_ROUTER_IN_ARP_RESOLVE, 150,
-                              ds_cstr(match), debug_drop_action(), lflow_ref,
-                              WITH_HINT(&nat->header_));
-                /* Now for packets coming from other (downlink) LRPs, allow ARP
-                 * resolve for the NAT IP, so that such packets can be
-                 * forwarded for E/W NAT. */
-                ds_clear(match);
-                ds_put_format(
-                    match, "outport == %s && %s == %s",
-                    nat_entry->l3dgw_port->json_key,
+                    match, "%s == %s",
                     is_v6 ? REG_NEXT_HOP_IPV6 : REG_NEXT_HOP_IPV4,
                     nat->external_ip);
                 ds_clear(actions);
+                /* !nat_entry->is_distributed implies nat_entry->l3dgw_port is
+                 * non-NULL. */
+                ovs_assert(l3dgw_port || nat_entry->is_distributed);
                 ds_put_format(
                     actions, "eth.dst = %s; next;",
                     nat_entry->is_distributed ? nat->external_mac :
-                    nat_entry->l3dgw_port->lrp_networks.ea_s);
+                    l3dgw_port->lrp_networks.ea_s);
                 ovn_lflow_add(lflows, od, S_ROUTER_IN_ARP_RESOLVE, 100,
                               ds_cstr(match), ds_cstr(actions), lflow_ref,
                               WITH_HINT(&nat->header_));
-                if (od->redirect_bridged && nat_entry->is_distributed) {
+                if (od->redirect_bridged && nat_entry->is_distributed
+                    && !vector_is_empty(&od->l3dgw_ports)) {
                     ds_clear(match);
                     ds_put_format(
                             match,
@@ -19060,8 +19136,11 @@ build_lrouter_nat_defrag_and_lb(
          * NAT external IP and NAT external mac so the ARP request
          * generated in the following stage is sent out with proper IP/MAC
          * src addresses.
+         * Without a DGP there is no gateway redirect port, and a flow
+         * like this without the outport term would rewrite the source
+         * of all east-west traffic of the logical IP.
          */
-        if (nat_entry->is_distributed) {
+        if (nat_entry->is_distributed && nat_entry->l3dgw_port) {
             ds_clear(match);
             ds_clear(actions);
             ds_put_format(match,
@@ -19168,7 +19247,7 @@ build_lrouter_nat_defrag_and_lb(
         }
     }
 
-    if (use_common_zone && od->nbr->n_nat) {
+    if (lrouter_use_common_zone(od) && od->nbr->n_nat) {
         ds_clear(match);
         ds_put_cstr(match, "ip && ct_mark.natted == 1");
         /* This flow is unique since it is in the egress pipeline but checks
