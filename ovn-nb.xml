@@ -4484,6 +4484,17 @@ or
       </p>
 
       <p>
+        A distributed NAT rule (a <code>dnat_and_snat</code> rule with
+        both <ref column="external_mac" table="NAT"/> and <ref
+        column="logical_port" table="NAT"/> set) does not require a
+        distributed gateway port: it is also processed in a distributed
+        manner on a logical router without one, provided the CMS
+        delivers the rule's traffic to the chassis where its logical
+        port resides.  See <code>Distributed NAT on Logical
+        Routers</code> in the <ref table="NAT"/> table.
+      </p>
+
+      <p>
         OVN 20.03 and earlier supported a third way to configure
         distributed gateway ports using
         <code>options:redirect-chassis</code> to specify the gateway
@@ -5647,6 +5658,49 @@ or
       Each record represents a NAT rule.
     </p>
 
+    <group title="Distributed NAT on Logical Routers">
+      <p>
+        A <code>dnat_and_snat</code> NAT rule (a floating IP) with both
+        the <ref column="logical_port"/> and <ref
+        column="external_mac"/> columns set is processed in a
+        distributed manner, on all chassis: its traffic is NATed on the
+        chassis where its logical port resides.  Any other NAT rule is
+        processed in a centralized manner: on a gateway router,
+        centrally on that router; on a distributed router with a
+        distributed gateway port, on the gateway chassis; on a
+        distributed router without a distributed gateway port, it gets
+        no NAT flows at all.  Which chassis the traffic of a
+        distributed rule reaches depends on the router:
+      </p>
+
+      <ul>
+        <li>
+          On a distributed router with a distributed gateway port (DGP),
+          OVN delivers the traffic that enters the network of the DGP
+          to the chassis where the NAT's logical port resides, and
+          answers ARP or ND requests for the NAT's external IP from
+          there.  See the <ref column="gateway_chassis"
+          table="Logical_Router_Port"/> column of the <ref
+          table="Logical_Router_Port"/> table.
+        </li>
+
+        <li>
+          A distributed router without a DGP has no gateway chassis, so
+          OVN does not direct the traffic of a NAT rule, nor answer ARP
+          or ND requests for its external IP: the CMS must make sure,
+          through its logical topology, that traffic to the external IP
+          is delivered to the chassis where the NAT's logical port
+          resides.  For example, dynamic routing (the <ref
+          column="options" key="dynamic-routing-redistribute"
+          table="Logical_Router_Port"/> option on the external LRP with
+          <code>nat</code>) can advertise the external IP's /32 from
+          the hosting chassis.  Note that gateway_mtu handling, NAT
+          hairpin (loopback) and EVPN MAC advertisement for the
+          external MAC all require a DGP and do not apply.
+        </li>
+      </ul>
+    </group>
+
     <column name="type">
       <p>Type of the NAT rule.</p>
       <ul>
@@ -5683,12 +5737,15 @@ or
       </p>
 
       <p>
-        This is only used on the gateway port on distributed routers.
-        This must be specified in order for the NAT rule to be
-        processed in a distributed manner on all chassis.  If this is
-        not specified for a NAT rule on a distributed router, then
-        this NAT rule will be processed in a centralized manner on
-        the gateway port instance on the gateway chassis.
+        This must be specified, together with <ref
+        column="logical_port"/>, in order for the NAT rule to be
+        processed in a distributed manner on all chassis, whether the
+        logical router has a distributed gateway port or not.  If this
+        is not specified, then this NAT rule is processed in a
+        centralized manner, on the gateway port instance on the gateway
+        chassis, if the logical router has one; on a logical router
+        without a distributed gateway port, such a rule gets no NAT
+        flows at all.
       </p>
 
       <p>
@@ -5733,12 +5790,15 @@ or
       </p>
 
       <p>
-        This is only used on distributed routers.  This must be
-        specified in order for the NAT rule to be processed in a
-        distributed manner on all chassis.  If this is not specified
-        for a NAT rule on a distributed router, then this NAT rule
-        will be processed in a centralized manner on the gateway
-        port instance on the gateway chassis.
+        This must be specified, together with <ref
+        column="external_mac"/>, in order for the NAT rule to be
+        processed in a distributed manner on all chassis, whether the
+        logical router has a distributed gateway port or not.  If this
+        is not specified, then this NAT rule is processed in a
+        centralized manner, on the gateway port instance on the gateway
+        chassis, if the logical router has one; on a logical router
+        without a distributed gateway port, such a rule gets no NAT
+        flows at all.
       </p>
     </column>
 

@@ -294,13 +294,21 @@ lr_nat_entry_set_logical_ip_cidr_bits(const struct ovn_datapath *od,
 
 /* Populates 'nat_entry->l3dgw_port' with the corresponding DGW port
  * (distributed gateway port) for the NAT entry, if any.  Sets
- * 'nat_entry->is_distributed' to true if the NAT entry is fully
- * distributed, that is, dnat_and_snat with valid DGW port and mac set.
- * It sets 'nat_entry->is_distributed' to false otherwise.
+ * 'nat_entry->is_distributed' to true if the NAT entry is distributed,
+ * meaning it has the following five properties
+ * 1. the router is not a gateway router
+ * 2. type == dnat_and_snat
+ * 3. logical_port is set on a router that is not a gateway_router
+ * 4. external_mac is set
+ * 5. the NAT's resolved DGP does not have a peer LSP that has a
+ *     chassisredirect port
  *
- * Returns false on failure to find an adequate DGW port.
+ * such a rule is distributed based on its own configuration alone.  It sets
+ * 'nat_entry->is_distributed' to false otherwise.
+ *
+ * Returns false if the NAT rule needs a DGW port and does not have one.
  * Returns true otherwise.
- *  */
+ */
 static bool
 lr_nat_entry_set_dgw_port(const struct ovn_datapath *od,
                           struct ovn_nat *nat_entry,
@@ -360,7 +368,7 @@ lr_nat_entry_set_dgw_port(const struct ovn_datapath *od,
         return true;
     }
 
-    if (!vector_is_empty(&od->l3dgw_ports) &&
+    if (!od->is_gw_router &&
         nat_entry->type == DNAT_AND_SNAT &&
         nat->logical_port && nat->external_mac) {
             nat_entry->is_distributed = true;

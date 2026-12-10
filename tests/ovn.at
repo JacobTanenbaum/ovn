@@ -48885,3 +48885,99 @@ AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG \
 OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn -- distributed NAT on a router without a gateway port])
+
+ovn_start
+CHECK_SCAPY()
+
+net_add n1
+
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+check ovs-vsctl set open . external-ids:ovn-bridge-mappings=phys:br-phys
+
+sim_add hv2
+as hv2
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.2
+check ovs-vsctl set open . external-ids:ovn-bridge-mappings=phys:br-phys
+
+check ovn-nbctl ls-add inside
+check ovn-nbctl lsp-add inside vm1
+check ovn-nbctl lsp-set-addresses vm1 "00:00:00:00:00:11 192.168.1.2"
+
+check ovn-nbctl ls-add outside
+check ovn-nbctl lsp-add outside outside-p
+check ovn-nbctl lsp-set-addresses outside-p "00:00:00:00:00:99 10.0.0.10"
+check ovn-nbctl lsp-add-localnet-port outside ln-outside phys
+
+check ovn-nbctl lr-add r1
+check ovn-nbctl lrp-add r1 r1-inside 00:00:00:00:00:21 192.168.1.1/24
+check ovn-nbctl lsp-add-router-port inside inside-r1 r1-inside
+check ovn-nbctl lrp-add r1 r1-out 00:00:00:00:00:22 10.0.0.1/24
+check ovn-nbctl lsp-add-router-port outside outside-r1 r1-out
+
+# A floating IP with no gateway chassis anywhere: the NAT is fully
+# distributed.  vm1 is bound to hv1, outside-p to hv2.
+check ovn-nbctl lr-nat-add r1 dnat_and_snat 10.0.0.100 192.168.1.2 \
+    vm1 00:00:00:00:00:01
+
+as hv1 ovs-vsctl -- add-port br-int hv1-vif1 -- \
+    set interface hv1-vif1 external-ids:iface-id=vm1 \
+    options:tx_pcap=hv1/vif1-tx.pcap \
+    options:rxq_pcap=hv1/vif1-rx.pcap
+
+as hv2 ovs-vsctl -- add-port br-int hv2-vif1 -- \
+    set interface hv2-vif1 external-ids:iface-id=outside-p \
+    options:tx_pcap=hv2/vif1-tx.pcap \
+    options:rxq_pcap=hv2/vif1-rx.pcap
+
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+OVN_POPULATE_ARP()
+
+as hv1 reset_pcap_file hv1-vif1 hv1/vif1
+as hv2 reset_pcap_file hv2-vif1 hv2/vif1
+
+# The outside host sends to the floating IP.  Per the CMS contract the
+# traffic is delivered to the chassis hosting vm1's network; here it
+# enters on hv2 via outside-p.  The DNAT flows of the distributed NAT
+# run on hv2 even though vm1 is hosted on hv1: they have no
+# is_chassis_resident term.
+fip_pkt=$(fmt_pkt "Ether(dst='00:00:00:00:00:22', src='00:00:00:00:00:99') / \
+                  IP(src='10.0.0.10', dst='10.0.0.100') / \
+                  UDP(sport=1234, dport=5678)")
+check as hv2 ovs-appctl netdev-dummy/receive hv2-vif1 $fip_pkt
+
+# vm1 receives the packet DNATed to 192.168.1.2 (with the TTL
+# decremented by routing).
+dnavted_pkt=$(fmt_pkt "Ether(dst='00:00:00:00:00:11', src='00:00:00:00:00:21') / \
+                      IP(src='10.0.0.10', dst='192.168.1.2', ttl=63) / \
+                      UDP(sport=1234, dport=5678)")
+echo "$dnavted_pkt" > dnat_expected
+OVN_CHECK_PACKETS([hv1/vif1-tx.pcap], [dnat_expected])
+
+as hv1 reset_pcap_file hv1-vif1 hv1/vif1
+as hv2 reset_pcap_file hv2-vif1 hv2/vif1
+
+# vm1 replies.  The reply is SNATed on hv1, where it enters the router
+# pipeline, with the NAT's external MAC and IP.
+reply_pkt=$(fmt_pkt "Ether(dst='00:00:00:00:00:21', src='00:00:00:00:00:11') / \
+                     IP(src='192.168.1.2', dst='10.0.0.10') / \
+                     UDP(sport=5678, dport=1234)")
+check as hv1 ovs-appctl netdev-dummy/receive hv1-vif1 $reply_pkt
+
+snated_pkt=$(fmt_pkt "Ether(dst='00:00:00:00:00:99', src='00:00:00:00:00:01') / \
+                      IP(src='10.0.0.100', dst='10.0.0.10', ttl=63) / \
+                      UDP(sport=5678, dport=1234)")
+echo "$snated_pkt" > snat_expected
+OVN_CHECK_PACKETS([hv2/vif1-tx.pcap], [snat_expected])
+
+OVN_CLEANUP([hv1], [hv2])
+AT_CLEANUP
+])

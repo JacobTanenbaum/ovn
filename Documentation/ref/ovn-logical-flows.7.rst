@@ -2136,6 +2136,15 @@ Ethernet headers.  It contains the following flows:
   This flow is only programmed on the gateway port instance on the chassis where
   the ``logical_port`` specified in the NAT rule resides.
 
+  On a distributed router without a distributed gateway port, the priority-50
+  flow matches only ``eth.dst == E``, without an ``inport`` or an
+  ``is_chassis_resident()`` term, and stores *E* instead of the port's Ethernet
+  address, with action ``xreg0[0..47]=E; next;``.  It is programmed on every
+  chassis: the CMS must make sure, through its logical topology, that the NAT
+  rule's traffic is delivered to the chassis where the ``logical_port``
+  specified in the NAT rule resides.  The ``options:gateway_mtu`` handling,
+  which reads the distributed gateway port's options, does not apply.
+
 - A priority-0 logical flow that matches all packets not already handled (match
   ``1``) and drops them (action ``drop;``).
 
@@ -2775,6 +2784,11 @@ pipeline as part of a reply.  It is unSNATted here.
     ``is_chassis_resident(cr-GW)`` where *cr-GW* is the chassis resident port of
     *GW*.
 
+  On a distributed router without a distributed gateway port, a distributed NAT
+  rule gets the same priority-100 flow without the ``inport`` and
+  ``is_chassis_resident()`` terms, on every chassis.  A NAT rule that cannot be
+  handled in a distributed manner gets no flow at all on such a router.
+
   A priority-0 logical flow with match ``1`` has actions ``next;``.
 
 .. _lr-in-6:
@@ -3038,6 +3052,12 @@ the egress pipeline.
 
   If the NAT rule cannot be handled in a distributed manner, then the
   priority-100 flow above is only programmed on the gateway chassis.
+
+  On a distributed router without a distributed gateway port, a distributed NAT
+  rule gets the same priority-100 flow (and the stateless variant's ICMPv4
+  helper flow) without the ``inport == GW`` and ``is_chassis_resident()``
+  terms, on every chassis.  A NAT rule that cannot be handled in a distributed
+  manner gets no flow at all on such a router.
 
   If the NAT rule has ``allowed_ext_ips`` configured, then there is an
   additional match ``ip4.src == allowed_ext_ips``. Similarly, for IPV6, match
@@ -3519,6 +3539,12 @@ contains the final destination.)  This table resolves the IP address in ``reg0``
   For IPv6 NAT entries, same flows are added, but using the register ``xxreg0``
   and field ``ip6`` for the match.
 
+  On a distributed router without a distributed gateway port, the priority-100
+  flow of a distributed NAT rule does not have the ``outport == P`` term: it
+  matches just ``reg0 == A`` (or ``xxreg0 == A``), since there is no gateway
+  port to steer by and the external MAC is globally unique.  The priority-150
+  anti-loop flow is not added, as it has no gateway port to loop on.
+
 - If the router datapath runs a port with ``redirect-type`` set to ``bridged``,
   for each distributed NAT rule with IP *A* in the ``logical_ip`` column and
   logical port *P* in the ``logical_port`` column of ``NAT`` table, a
@@ -3842,6 +3868,18 @@ Egress Table 1: UNDNAT on Distributed Routers
   associated with the IP address *A* in the NAT rule.  This allows upstream MAC
   learning to point to the correct chassis.
 
+- For each distributed NAT rule of a router without a gateway port (other than
+  a Gateway router), a priority-100 flow is programmed on every chassis that
+  matches ``ip && IP.src == B``, where *IP* is ``ip4`` or ``ip6``, with the
+  same action as the distributed NAT rules above: ``eth.src = EA; ct_dnat;``
+  (``eth.src = EA; next;`` for a stateless rule, and ``ct_dnat_in_czone``
+  instead of ``ct_dnat`` with ``use_common_zone`` set in ``NB_Global``).  The
+  match does not include a gateway port or ``is_chassis_resident``: the replies
+  are unDNATed on the chassis where they re-enter the router, which the CMS
+  must make sure is the chassis where the NAT rule's ``logical_port`` resides.
+  A NAT rule that cannot be handled in a distributed manner gets no flow at all
+  on such a router.
+
 .. _lr-out-2:
 
 Egress Table 2: Post UNDNAT
@@ -3972,6 +4010,14 @@ based on the configuration in the OVN Northbound database.
   additional action (for both the flows) ``eth.src = EA;``, where *EA* is the
   ethernet address associated with the IP address *A* in the NAT rule.  This
   allows upstream MAC learning to point to the correct chassis.
+
+  On a distributed router without a distributed gateway port, a distributed NAT
+  rule gets the same flows without the ``outport == GW`` and
+  ``is_chassis_resident()`` terms, on every chassis, and without the priority
+  increase of 128 (there is no gateway-chassis flow to outrank).  The opposite
+  direction CT tracking flows below are not added, as they require the gateway
+  port.  A NAT rule that cannot be handled in a distributed manner gets no flow
+  at all on such a router.
 
   If the NAT rule has ``allowed_ext_ips`` configured, then there is an
   additional match ``ip4.dst == allowed_ext_ips``. Similarly, for IPV6, match
